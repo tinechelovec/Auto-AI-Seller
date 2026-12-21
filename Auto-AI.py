@@ -833,18 +833,17 @@ def _validate_database_name(name: str, ignore_id: str = '') -> str:
     return clean
 
 
-def _create_database(name: str, product_id: int, product_title: str) -> Dict[str, Any]:
+def _create_database(name: str) -> Dict[str, Any]:
     with _database_lock:
         clean = _validate_database_name(name)
-        pid = max(0, int(product_id or 0))
         meta = _load_databases_meta()
         database_id = uuid.uuid4().hex[:12]
         now = _now_str()
         item = {
             'id': database_id,
             'name': clean,
-            'product_id': pid,
-            'product_title': str(product_title or (f'товар {pid}' if pid else clean))[:160],
+            'product_id': 0,
+            'product_title': clean,
             'created_at': now,
             'updated_at': now,
             'total_added': 0,
@@ -1021,49 +1020,6 @@ def _release_database_reservation(database_id: str, order_id: str) -> int:
         inv['history'].append({'ts': _now_str(), 'event': 'release', 'order_id': str(order_id), 'qty': len(values)})
         _save_database_inventory(database_id, inv)
         return len(values)
-
-
-def _replenish_database_from_api(database_id: str, qty: int) -> Dict[str, Any]:
-    db = _database_by_id(database_id)
-    if not db:
-        raise ValueError('База не найдена')
-    pid = int(db.get('product_id') or 0)
-    if pid <= 0:
-        raise ValueError('Эта база не привязана к товару BLUM Store')
-    client = _get_client()
-    if client is None:
-        raise ValueError('API-ключ BLUM Store не задан')
-    item = _catalog_product_by_id(pid)
-    if item and item.get('requires_customer_data'):
-        raise ValueError('Этот товар требует customer_data при покупке и не подходит для закупки в базу')
-    need = max(1, int(qty))
-    client_order_id = f'db-{database_id[:8]}-{int(time.time())}-{uuid.uuid4().hex[:6]}'
-    resp = client.create_order(pid, need, client_order_id=client_order_id)
-    state = str(resp.get('state') or '').lower()
-    api_order_id = str(resp.get('order_id') or '')
-    if state == 'processing' and api_order_id:
-        resp = _poll_blum_order(client, api_order_id, max_wait_sec=120.0)
-        state = str(resp.get('state') or '').lower()
-    if state == 'failed':
-        raise ValueError(f"BLUM не выдал товар (средства возвращены на баланс): {resp.get('error') or 'ошибка поставщика'}")
-    if state != 'completed':
-        raise ValueError(f'Заказ BLUM {api_order_id} ещё в обработке (state={state}). Проверьте позже в «API-заказы BLUM».')
-    items = [v for x in (resp.get('items') or []) if (v := _clean_goods_value(x))]
-    if not items:
-        raise ValueError('BLUM вернул пустой список items')
-    imp = _import_database_items(database_id, items, source='blum_api')
-    _catalog_cache['ts'] = 0.0
-    _request_stock_check()
-    return {
-        'ok': True,
-        'order_id': api_order_id,
-        'added': imp['added'],
-        'skipped': imp['skipped'],
-        'available': imp['available'],
-        'price': float(resp.get('price') or 0.0),
-        'balance': resp.get('balance'),
-    }
-
 
 
 def _persistent_backup_files() -> List[Tuple[Path, str]]:
@@ -3218,6 +3174,24 @@ def _binding_effective_stock_cached(binding: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def _provider_balance_cache(provider):
+    return {
+        'banca': (_banca_last_balance_ts, _banca_last_balance_rub),
+        'gord': (_gord_last_balance_ts, _gord_last_balance_rub),
+        'snow': (_snow_last_balance_ts, _snow_last_balance_rub),
+        'r1x': (_r1x_last_balance_ts, _r1x_last_balance_rub),
+        'blum': (_last_balance_ts, _last_balance_rub),
+    }[provider]
+
+
+def _store_functions(provider):
+    return {
+        'banca': (_get_banca_client, _banca_product_by_id, _banca_stock, _refresh_banca_balance, _banca_catalog_cache),
+        'gord': (_get_gord_client, _gord_product_by_id, _gord_stock, _refresh_gord_balance, _gord_catalog_cache),
+        'snow': (_get_snow_client, _snow_product_by_id, _snow_stock, _refresh_snow_balance, _snow_catalog_cache),
+    }[provider]
+
+
 def _binding_balance_limit(
     binding: Dict[str, Any],
     balances: Optional[Dict[str, Optional[float]]] = None,
@@ -3227,9 +3201,10 @@ def _binding_balance_limit(
         return (None, None, None)
     provider = _provider_code(binding.get('api_provider'))
     qty = _binding_qty_per_unit(binding)
-    if provider == 'banca':
-        item = _banca_product_by_id(int(binding.get('product_id') or 0), max_age)
-        if not item or not _banca_stock(item, qty)[0]:
+    if provider in ('banca', 'gord', 'snow'):
+        _, lookup, stock_info, _, _ = _store_functions(provider)
+        item = lookup(int(binding.get('product_id') or 0), max_age)
+        if not item or not stock_info(item, qty)[0]:
             return (None, None, None)
         unit_cost = item['price']
     elif provider == 'r1x':
@@ -3255,8 +3230,7 @@ def _binding_balance_limit(
         balance = balances.get(provider)
     else:
         now = time.time()
-        ts = _banca_last_balance_ts if provider == 'banca' else (_r1x_last_balance_ts if provider == 'r1x' else _last_balance_ts)
-        cached = _banca_last_balance_rub if provider == 'banca' else (_r1x_last_balance_rub if provider == 'r1x' else _last_balance_rub)
+        ts, cached = _provider_balance_cache(provider)
         balance = cached if ts > 0 and now - ts <= 90.0 else None
     if balance is None:
         return (None, cost, None)
@@ -3267,8 +3241,10 @@ def _binding_balance_limit(
 
 def _binding_tag_ref(binding: Dict[str, Any]) -> str:
     provider = _provider_code(binding.get('api_provider'))
-    if provider == 'banca':
-        raw = 'banca-' + str(int(binding.get('product_id') or 0))
+    if binding.get('delivery_mode') == 'database':
+        raw = 'db-' + str(binding.get('database_id') or '')
+    elif provider in ('banca', 'gord', 'snow'):
+        raw = provider + '-' + str(int(binding.get('product_id') or 0))
     elif provider == 'r1x':
         raw = str(binding.get('product_code') or '')
     else:
@@ -3696,8 +3672,6 @@ def _configure_lot_database(lot_id: str, database_id: str) -> Dict[str, Any]:
         }
         _bindings[str(lot_id)] = _normalize_binding(binding)
         _save_bindings()
-    if int(db.get('product_id') or 0) > 0:
-        _apply_lot_sync(str(lot_id), int(db['product_id']))
     _request_stock_check()
     return _bindings[str(lot_id)]
 
@@ -3895,8 +3869,8 @@ def _find_binding(order, event) -> Tuple[Optional[str], Optional[Dict[str, Any]]
         if tag_lot_id and tag_lot_id in bindings:
             _log_event('binding_match', order_id=oid or '?', lot_id=tag_lot_id, source='description_lot_tag')
             return (tag_lot_id, bindings[tag_lot_id], full_order)
-        if tag_ref.startswith('banca-') and tag_ref[6:].isdigit():
-            matches = [(k, b) for k, b in bindings.items() if _provider_code(b.get('api_provider')) == 'banca' and int(b.get('product_id', -1)) == int(tag_ref[6:])]
+        if re.fullmatch(r'(?:banca|snow|gord)-[0-9]+|db-[a-f0-9]{12}', tag_ref):
+            matches = [(k, b) for k, b in bindings.items() if _binding_tag_ref(b) == tag_ref]
         elif tag_ref.isdigit():
             pid = int(tag_ref)
             matches = [(k, b) for k, b in bindings.items() if _provider_code(b.get('api_provider')) == 'blum' and int(b.get('product_id', -1)) == pid]
@@ -5119,8 +5093,9 @@ def _stock_check_once() -> None:
         for provider in providers:
             try:
                 now = time.time()
-                if provider == 'banca':
-                    balances[provider] = _banca_last_balance_rub if _banca_last_balance_ts and now - _banca_last_balance_ts <= 45 else _refresh_banca_balance()
+                if provider in ('banca', 'gord', 'snow'):
+                    ts, cached = _provider_balance_cache(provider)
+                    balances[provider] = cached if ts and now - ts <= 45 else _store_functions(provider)[3]()
                 elif provider == 'r1x':
                     if _get_r1x_client() is None:
                         balances[provider] = None
@@ -6361,7 +6336,7 @@ def _menu_databases(chat_id, message_id=None) -> None:
     lines = [
         '🗃 <b>Базы товаров</b>',
         '',
-        'Локальные базы можно пополнять текстом, файлом или закупать напрямую из BLUM Store API.',
+        'Добавьте товар текстом или файлом .txt. Каждая строка будет выдаваться как отдельная позиция.',
         '',
     ]
     for db in meta['databases']:
@@ -6371,8 +6346,7 @@ def _menu_databases(chat_id, message_id=None) -> None:
         rows.append([(f"🗃 {db['name'][:26]} · {available} шт.", f"bs_db:{db['id']}")])
     if not meta['databases']:
         lines.append('Баз пока нет.')
-    rows.append([('➕ Создать базу из каталога', 'bs_db_create')])
-    rows.append([('➕ Создать свободную базу', 'bs_db_create_free')])
+    rows.append([('➕ Создать базу', 'bs_db_create')])
     rows.append([('🔙 Назад', 'bs_plugin_set')])
     _tg_edit(chat_id, message_id, '\n'.join(lines), _make_kb(rows)) if message_id else _tg_send(chat_id, '\n'.join(lines), _make_kb(rows))
 
@@ -6385,11 +6359,9 @@ def _menu_database_detail(chat_id, message_id, database_id: str) -> None:
     available = _database_stock(database_id)
     reserved = _database_reserved_count(database_id)
     refs = _database_references(database_id)
-    pid = int(db.get('product_id') or 0)
     text = (
         f"🗃 <b>{_esc(db['name'])}</b>\n\n"
         f"📦 Товар: <b>{_esc(db['product_title'])}</b>"
-        + (f"\nID BLUM: <code>{pid}</code>" if pid else "\n<i>Свободная база (без привязки к ID BLUM)</i>")
         + f"\n✅ Доступно: <b>{available}</b>\n"
         f"⏳ В резерве: <b>{reserved}</b>\n"
         f"➕ Всего добавлено: <b>{db['total_added']}</b>\n"
@@ -6397,8 +6369,6 @@ def _menu_database_detail(chat_id, message_id, database_id: str) -> None:
         f"🔗 Используют лоты: <b>{len(refs)}</b>"
     )
     rows = [[('👁 Просмотреть позиции', f'bs_db_view:{database_id}:available')]]
-    if pid > 0:
-        rows.append([('🛒 Закупить в базу через BLUM API', f'bs_db_replenish:{database_id}')])
     rows.extend([
         [('📝 Добавить текстом', f'bs_db_imp_txt:{database_id}'), ('📎 Загрузить .txt', f'bs_db_imp_file:{database_id}')],
         [('✏️ Переименовать', f'bs_db_rename:{database_id}')],
@@ -6440,26 +6410,6 @@ def _menu_database_items(chat_id, message_id, database_id: str, section: str = '
         rows.append([('📥 Скачать доступные .txt', f'bs_db_export:{database_id}')])
     rows.append([('🔙 К базе', f'bs_db:{database_id}')])
     _tg_edit(chat_id, message_id, '\n'.join(lines)[:4000], _make_kb(rows))
-
-
-def _menu_database_product_select(chat_id, message_id=None, page: int = 0) -> None:
-    try:
-        items = [it for it in _visible_catalog() if not it.get('requires_customer_data')]
-    except Exception as e:
-        _tg_edit(chat_id, message_id, f'❌ Каталог недоступен: {_esc(e)}', _make_kb([[('🔙 К базам', 'bs_databases')]]))
-        return
-    pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
-    page = max(0, min(int(page), pages - 1))
-    rows = []
-    for it in items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
-        name = str(it.get('name') or it.get('name_en') or '?')[:26]
-        rows.append([(f"{name} · {_fmt_rub(it.get('price'))} · {_format_stock_badge(it)}", f"bs_dbprod:{it.get('id')}")])
-    if pages > 1:
-        rows.append([('⬅️', f'bs_dbprodp:{max(0, page - 1)}'), (f'{page + 1}/{pages}', 'bs_noop'), ('➡️', f'bs_dbprodp:{min(pages - 1, page + 1)}')])
-    rows.append([('❌ Отмена', 'bs_databases')])
-    text = '🗃 <b>Создание базы из каталога BLUM Store</b>\n\nВыберите товар (показаны товары без требования customer_data):'
-    _tg_edit(chat_id, message_id, text, _make_kb(rows)) if message_id else _tg_send(chat_id, text, _make_kb(rows))
-
 
 
 def _menu_lot_settings(chat_id, message_id=None, page: int = 0, section: str = 'all') -> None:
@@ -6571,13 +6521,15 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             source = f"🗃 <b>{_esc(db['name'])}</b> — {_esc(db['product_title'])}" if db else '🗃 <i>база не найдена</i>'
             lines.append('• Режим: <b>🗃 Локальная база</b>')
             lines.append(f'• Источник: {source}')
-        elif provider == 'banca':
+        elif provider in ('banca', 'gord', 'snow'):
             pid = int(binding.get('product_id') or 0)
-            lines.append('• Режим: <b>🏦 Автозакупка BancaStore API</b>')
+            icon = {'banca':'🏦', 'gord':'🛒', 'snow':'❄️'}[provider]
+            lines.append(f'• Режим: <b>{icon} Автозакупка {_provider_label(provider)} API</b>')
             lines.append(f"• Товар: <b>{_esc(binding.get('product_title'))}</b> (ID <code>{pid}</code>)")
-            item = next((i for i in _banca_catalog_cache['items'] if i['id'] == pid), None)
+            item = next((i for i in _store_functions(provider)[4]['items'] if int(i['id']) == pid), None)
             if item:
-                lines.append(f'• Закупка: {_fmt_rub(item["price"])} · Сток: {_format_stock_badge(item)} · ×{item["min_quantity"]}–{item["max_quantity"]}')
+                limits = f' · ×{item["min_quantity"]}–{item["max_quantity"]}' if provider == 'banca' else ''
+                lines.append(f'• Закупка: {_fmt_rub(item["price"])} · Сток: {_format_stock_badge(item)}{limits}')
         elif provider == 'r1x':
             code = str(binding.get('product_code') or '')
             lines.append('• Режим: <b>⚡ Автозакупка R1X3ZYY API</b>')
@@ -6619,10 +6571,9 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             try:
                 qty_for_price = _binding_qty_per_unit(binding)
                 unit_cost = (float(item.get('price_rub') or 0.0) if provider == 'r1x'
-                             else (item['price'] if provider == 'banca' else _calc_blum_unit_price(item, qty_for_price)))
+                             else (item['price'] if provider in ('banca', 'gord', 'snow') else _calc_blum_unit_price(item, qty_for_price)))
                 one_sale_cost = unit_cost * qty_for_price
-                last_ts = _banca_last_balance_ts if provider == 'banca' else (_r1x_last_balance_ts if provider == 'r1x' else _last_balance_ts)
-                last_bal = _banca_last_balance_rub if provider == 'banca' else (_r1x_last_balance_rub if provider == 'r1x' else _last_balance_rub)
+                last_ts, last_bal = _provider_balance_cache(provider)
                 if one_sale_cost > 0 and last_bal is not None and last_ts > 0 and time.time() - last_ts <= 90:
                     affordable = max(0, int((float(last_bal) + 1e-7) // one_sale_cost))
                     if stock_cached is not None:
@@ -6650,7 +6601,7 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             cd_mode = 'статичное значение' if binding.get('static_customer_data') else 'автозапрос у покупателя в чате'
             lines.append(f'• Данные (<code>customer_data</code>): <b>{cd_mode}</b>')
     else:
-        lines.append('⚠️ <b>Лот ещё не привязан.</b>\nВыберите поставщика (BLUM Store, R1X3ZYY, BancaStore или локальная база), чтобы включить автовыдачу.')
+        lines.append('⚠️ <b>Лот ещё не привязан.</b>\nВыберите поставщика (BLUM Store, R1X3ZYY, BancaStore, Gord Store, Snow Shop) или локальную базу, чтобы включить автовыдачу.')
 
     state_label = '🟢 Включён' if lot_active else '🔴 Выключен'
     rows = []
@@ -6660,6 +6611,9 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             rows.append([('🗃 Сменить базу', f'bs_lot_db:{lot_id}'), ('🚚 Режим: База', f'bs_lot_mode:{lot_id}')])
         elif provider == 'banca':
             rows.append([('🏦 Сменить товар Banca', f'bs_banca_pick:{lot_id}:0'), ('🚚 Режим: Banca', f'bs_lot_mode:{lot_id}')])
+        elif provider in ('gord', 'snow'):
+            icon = '🛒' if provider == 'gord' else '❄️'
+            rows.append([(f'{icon} Сменить товар {_provider_label(provider)}', f'bs_{provider}_pick:{lot_id}:0'), (f'🚚 Режим: {_provider_label(provider)}', f'bs_lot_mode:{lot_id}')])
         elif provider == 'r1x':
             rows.append([('⚡ Сменить товар R1X', f'bs_lot_r1xp:{lot_id}:0'), ('🚚 Режим: R1X', f'bs_lot_mode:{lot_id}')])
         else:
@@ -6676,6 +6630,7 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
         rows.append([(state_label, f'bs_lot_toggle:{lot_id}')])
         rows.append([('🌐 Товар BLUM API', f'bs_lot_apicat:{lot_id}'), ('⚡ Товар R1X3ZYY', f'bs_lot_r1xp:{lot_id}:0')])
         rows.append([('🏦 Товар BancaStore', f'bs_banca_pick:{lot_id}:0')])
+        rows.append([('🛒 Товар Gord Store', f'bs_gord_pick:{lot_id}:0'), ('❄️ Товар Snow Shop', f'bs_snow_pick:{lot_id}:0')])
         rows.append([('🗃 Привязать локальную базу', f'bs_lot_db:{lot_id}')])
     rows.append([('🗑 Удалить лот', f'bs_lot_del_menu:{lot_id}'), ('🔙 К лотам', 'bs_lot_set')])
     _tg_edit(chat_id, message_id, '\n'.join(lines), _make_kb(rows)) if message_id else _tg_send(chat_id, '\n'.join(lines), _make_kb(rows))
@@ -6731,19 +6686,22 @@ def _run_lot_readiness_check(chat_id, message_id, lot_id: str) -> None:
             lines.append(f"{'✅' if st >= qty else '❌'} База «{_esc(db['name'])}»: доступно {st} шт. (нужно {qty} шт.)")
             if st < qty:
                 ok_all = False
-    elif provider == 'banca':
+    elif provider in ('banca', 'gord', 'snow'):
         try:
-            client = _get_banca_client()
+            get_client, lookup, stock_info, refresh, _ = _store_functions(provider)
+            client = get_client()
             if not client:
                 raise ValueError('API-ключ не задан')
             pid = int(b['product_id'])
-            item = _banca_product_by_id(pid, 0)
-            ok, stock = _banca_stock(item, qty)
+            item = lookup(pid, 0)
+            ok, stock = stock_info(item, qty)
             if not ok or (stock is not None and stock < qty):
                 raise ValueError('Товар недоступен или недопустимое количество')
-            total = float(client.quote(pid, qty))
-            bal = _refresh_banca_balance()
-            lines.append(f'✅ Товар BancaStore: ×{qty}, закупка {_fmt_rub(total)}')
+            total = float(client.quote(pid, qty)) if provider == 'banca' else float(item['price']) * qty
+            bal = refresh()
+            if bal is None or total <= 0:
+                raise ValueError('Не удалось проверить баланс или цену')
+            lines.append(f'✅ Товар {_provider_label(provider)}: ×{qty}, закупка {_fmt_rub(total)}')
             lines.append(f'{"✅" if bal >= total else "❌"} Баланс: {_fmt_rub(bal)}')
             ok_all = ok_all and bal >= total
             if cfg_get('loss_protection'):
@@ -6752,7 +6710,7 @@ def _run_lot_readiness_check(chat_id, message_id, lot_id: str) -> None:
                     lines.append(f'❌ Цена продажи ниже необходимой: {_fmt_rub(floor)}')
                     ok_all = False
         except Exception as e:
-            lines.append('❌ BancaStore: ' + _esc(str(e)[:200]))
+            lines.append(f'❌ {_provider_label(provider)}: ' + _esc(str(e)[:200]))
             ok_all = False
     elif provider == 'r1x':
         rclient = _get_r1x_client()
@@ -7785,27 +7743,10 @@ def _cb_router(call) -> None:
     if data == 'bs_databases':
         _menu_databases(chat_id, message_id)
         return
-    if data == 'bs_db_create':
-        _menu_database_product_select(chat_id, message_id, 0)
-        return
-    if data == 'bs_db_create_free':
+    if data in ('bs_db_create', 'bs_db_create_free'):
         _set_wait(
             chat_id, message_id, 'db_create_name', 'bs_databases',
-            '🗃 <b>Создание свободной базы</b>\n\nВведите название новой базы (2–80 символов):',
-            product_id=0, product_title='Свободная база',
-        )
-        return
-    if data.startswith('bs_dbprodp:'):
-        _menu_database_product_select(chat_id, message_id, int(data.split(':', 1)[1]))
-        return
-    if data.startswith('bs_dbprod:'):
-        pid = int(data.split(':', 1)[1])
-        item = _catalog_product_by_id(pid)
-        ptitle = str((item or {}).get('name') or f'товар {pid}')
-        _set_wait(
-            chat_id, message_id, 'db_create_name', 'bs_databases',
-            f'🗃 <b>Создание базы для «{_esc(ptitle)}»</b>\n\nВведите название новой базы (2–80 символов):',
-            product_id=pid, product_title=ptitle,
+            '🗃 <b>Создание локальной базы</b>\n\nВведите название новой базы (2–80 символов):',
         )
         return
     if data.startswith('bs_db:'):
@@ -7830,14 +7771,6 @@ def _cb_router(call) -> None:
                     p.unlink(missing_ok=True)
             else:
                 _tg_send(chat_id, 'База пуста.')
-        return
-    if data.startswith('bs_db_replenish:'):
-        db_id = data.split(':', 1)[1]
-        _set_wait(
-            chat_id, message_id, 'db_replenish_qty', f'bs_db:{db_id}',
-            '🛒 <b>Закупка в базу через BLUM Store API</b>\n\nВведите количество единиц для покупки:',
-            database_id=db_id,
-        )
         return
     if data.startswith('bs_db_imp_txt:'):
         db_id = data.split(':', 1)[1]
@@ -8673,7 +8606,7 @@ def _text_handler(message) -> None:
 
     if action == 'db_create_name':
         try:
-            db = _create_database(text, int(st.get('product_id') or 0), str(st.get('product_title') or text))
+            db = _create_database(text)
             _waiting.pop(chat_id, None)
             _tg_send(chat_id, f"✅ База «{_esc(db['name'])}» создана.")
             _menu_database_detail(chat_id, None, db['id'])
@@ -8705,33 +8638,6 @@ def _text_handler(message) -> None:
         _menu_database_detail(chat_id, None, db_id)
         return
 
-    if action == 'db_replenish_qty':
-        db_id = str(st.get('database_id') or '')
-        try:
-            qty = int(text)
-            if not 1 <= qty <= 500:
-                raise ValueError()
-        except Exception:
-            _tg_send(chat_id, '❌ Введите целое число от 1 до 500.')
-            return
-        _waiting.pop(chat_id, None)
-        _tg_send(chat_id, f'⏳ Закупаю {qty} шт. через BLUM Store API…')
-        def _rep():
-            try:
-                res = _replenish_database_from_api(db_id, qty)
-                bal_line = f"\n💰 Баланс BLUM: {_fmt_rub(res['balance'])}" if res.get('balance') is not None else ''
-                _tg_send(
-                    chat_id,
-                    f"✅ Закупка в базу выполнена!\n"
-                    f"Заказ BLUM: <code>{_esc(res['order_id'])}</code>\n"
-                    f"Добавлено: <b>{res['added']}</b> (дублей: {res['skipped']})\n"
-                    f"Потрачено: <b>{_fmt_rub(res['price'])}</b>{bal_line}",
-                )
-            except Exception as e:
-                _tg_send(chat_id, f'❌ Не удалось закупить в базу: {_esc(e)}')
-            _menu_database_detail(chat_id, None, db_id)
-        threading.Thread(target=_rep, daemon=True).start()
-        return
 
 
 def _document_handler(message) -> None:
