@@ -45,7 +45,7 @@ except Exception:
     tg_types = None
 
 NAME = 'Auto AI Seller'
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 DESCRIPTION = 'Автоматическая продажа нейросетей.'
 CREDITS = '@tinechelovec'
 UUID = 'b7d94a2e-6f13-4c8b-9e41-2a5f8c3d7e10'
@@ -65,6 +65,8 @@ R1X_SUPPORT_URL = 'https://t.me/r1x3zyyshop_support'
 GORD_BASE_URL = 'https://gordstore.vip/api/v1'
 GORD_DOCS_URL = 'https://gordstore.vip/api/docs'
 SNOW_BASE_URL = 'https://api.snowstore.xyz/api/v1'
+UTCV_BASE_URL = 'https://utcv4.shop/api/v1'
+UTCV_DOCS_URL = 'https://utcv4.shop/api-docs/index.html'
 CREATOR_URL = 'https://t.me/tinechelovec'
 CHANNEL_URL = 'https://t.me/by_thc'
 GROUP_URL = 'https://t.me/dev_thc_chat'
@@ -151,6 +153,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     'snow_api_key': '',
     'snow_base_url': SNOW_BASE_URL,
     'snow_proxy': '',
+    'utcv_api_key': '',
+    'utcv_base_url': UTCV_BASE_URL,
+    'utcv_proxy': '',
     'webhook_url': '',
     'plugin_enabled': True,
     'buyer_stock_command_enabled': True,
@@ -251,6 +256,9 @@ _lot_request_lock = threading.RLock()
 _lot_retry_at = 0.0
 _lot_next_at = 0.0
 _stock_wake = threading.Event()
+PROVIDER_UNREACHABLE_COOLDOWN_SEC = 3600.0
+_provider_health_lock = threading.RLock()
+_provider_health: Dict[str, Dict[str, Any]] = {}
 _event_queues: Dict[str, queue.Queue] = {}
 _event_keys: set = set()
 _event_lock = threading.Lock()
@@ -511,6 +519,7 @@ def _reset_api_runtime() -> None:
     _last_balance_rub = None
     _last_balance_ts = 0.0
     _low_balance_alerted = False
+    _provider_clear_cooldown('blum')
 
 
 def _reset_r1x_runtime() -> None:
@@ -522,6 +531,7 @@ def _reset_r1x_runtime() -> None:
     _r1x_last_balance_usd = None
     _r1x_last_balance_ts = 0.0
     _r1x_low_balance_alerted = False
+    _provider_clear_cooldown('r1x')
 
 
 def _clear_api_key() -> None:
@@ -537,7 +547,7 @@ def _clear_r1x_keys() -> None:
 
 def _provider_code(provider: Any) -> str:
     code = str(provider or '').strip().lower()
-    return code if code in ('r1x', 'banca', 'gord', 'snow') else 'blum'
+    return code if code in ('r1x', 'banca', 'gord', 'snow', 'utcv') else 'blum'
 
 
 def _provider_label(provider):
@@ -546,8 +556,79 @@ def _provider_label(provider):
         'banca': 'BancaStore',
         'gord': 'Gord Store',
         'snow': 'Snow Shop',
+        'utcv': 'utcv shop',
         'blum': 'BLUM Store',
     }[_provider_code(provider)]
+
+
+def _provider_mark_ok(provider: str) -> None:
+    code = _provider_code(provider)
+    with _provider_health_lock:
+        _provider_health[code] = {
+            'ok': True,
+            'last_ok_ts': time.time(),
+            'last_fail_ts': 0.0,
+            'next_retry_at': 0.0,
+            'last_error': '',
+            'alerted': False,
+        }
+
+
+def _provider_mark_unreachable(provider: str, error: Any) -> bool:
+    code = _provider_code(provider)
+    now = time.time()
+    err_str = str(error or '').strip()[:160]
+    with _provider_health_lock:
+        prev = _provider_health.get(code) or {}
+        was_alerted = bool(prev.get('alerted'))
+        _provider_health[code] = {
+            'ok': False,
+            'last_ok_ts': float(prev.get('last_ok_ts') or 0.0),
+            'last_fail_ts': now,
+            'next_retry_at': now + PROVIDER_UNREACHABLE_COOLDOWN_SEC,
+            'last_error': err_str,
+            'alerted': True,
+        }
+        return not was_alerted
+
+
+def _provider_in_cooldown(provider: str) -> bool:
+    code = _provider_code(provider)
+    with _provider_health_lock:
+        st = _provider_health.get(code)
+        if not st or st.get('ok', True):
+            return False
+        return time.time() < float(st.get('next_retry_at') or 0.0)
+
+
+def _provider_cooldown_remaining_min(provider: str) -> int:
+    code = _provider_code(provider)
+    with _provider_health_lock:
+        st = _provider_health.get(code)
+        if not st or st.get('ok', True):
+            return 0
+        rem = float(st.get('next_retry_at') or 0.0) - time.time()
+        return max(0, int((rem + 59) // 60))
+
+
+def _provider_clear_cooldown(provider: str) -> None:
+    code = _provider_code(provider)
+    with _provider_health_lock:
+        _provider_health.pop(code, None)
+
+
+def _provider_status_badge(provider: str, has_key: bool, has_balance: bool = False) -> str:
+    if not has_key:
+        return '⚪️ ключ не задан'
+    code = _provider_code(provider)
+    with _provider_health_lock:
+        st = _provider_health.get(code)
+    if st and st.get('ok') is False:
+        rem = _provider_cooldown_remaining_min(code)
+        return f'🔴 недоступен (повтор через {rem} мин)' if rem > 0 else '🔴 недоступен'
+    if (st and st.get('ok') is True) or has_balance:
+        return '🟢 работает'
+    return '🟢 ключ задан'
 
 
 def _normalize_proxy_url(raw: str) -> str:
@@ -603,10 +684,13 @@ def _normalize_binding(value: Any) -> Dict[str, Any]:
         qty = max(1, int(b.get('qty_per_unit', b.get('qty', 1)) or 1))
     except Exception:
         qty = 1
-    try:
-        pid = int(b.get('product_id') or 0)
-    except Exception:
-        pid = 0
+    if provider == 'utcv':
+        pid = str(b.get('product_id') or '').strip()
+    else:
+        try:
+            pid = int(b.get('product_id') or 0)
+        except Exception:
+            pid = 0
     fq_raw = b.get('fixed_quantity')
     try:
         fq = int(fq_raw) if fq_raw is not None and int(fq_raw) > 0 else None
@@ -1721,10 +1805,15 @@ def _refresh_balance() -> Optional[float]:
     client = _get_client()
     if client is None:
         return None
-    bal = client.get_balance_rub()
-    _last_balance_rub = bal
-    _last_balance_ts = time.time()
-    return bal
+    try:
+        bal = client.get_balance_rub()
+        _last_balance_rub = bal
+        _last_balance_ts = time.time()
+        _provider_mark_ok('blum')
+        return bal
+    except Exception as exc:
+        _provider_mark_unreachable('blum', exc)
+        raise
 
 
 
@@ -1934,13 +2023,18 @@ def _refresh_r1x_balance() -> Optional[float]:
     client = _get_r1x_client()
     if client is None:
         return None
-    data = client.get_balance()
-    bal_rub = float(data.get('balance_rub') or 0.0)
-    bal_usd = data.get('balance_usd')
-    _r1x_last_balance_rub = bal_rub
-    _r1x_last_balance_usd = float(bal_usd) if bal_usd is not None else None
-    _r1x_last_balance_ts = time.time()
-    return bal_rub
+    try:
+        data = client.get_balance()
+        bal_rub = float(data.get('balance_rub') or 0.0)
+        bal_usd = data.get('balance_usd')
+        _r1x_last_balance_rub = bal_rub
+        _r1x_last_balance_usd = float(bal_usd) if bal_usd is not None else None
+        _r1x_last_balance_ts = time.time()
+        _provider_mark_ok('r1x')
+        return bal_rub
+    except Exception as exc:
+        _provider_mark_unreachable('r1x', exc)
+        raise
 
 
 def _r1x_stock_info(item: Optional[dict]) -> Tuple[bool, Optional[int]]:
@@ -1976,6 +2070,7 @@ def _reset_banca_runtime():
     _banca_last_balance_rub = None
     _banca_last_balance_ts = 0.0
     _banca_low_balance_alerted = False
+    _provider_clear_cooldown('banca')
 
 
 def _banca_money(value):
@@ -2114,11 +2209,16 @@ def _refresh_banca_balance():
     client = _get_banca_client()
     if not client:
         return None
-    data = client.get('/me')
-    _banca_rub(data)
-    _banca_last_balance_rub = float(_banca_money(data.get('balance')))
-    _banca_last_balance_ts = time.time()
-    return _banca_last_balance_rub
+    try:
+        data = client.get('/me')
+        _banca_rub(data)
+        _banca_last_balance_rub = float(_banca_money(data.get('balance')))
+        _banca_last_balance_ts = time.time()
+        _provider_mark_ok('banca')
+        return _banca_last_balance_rub
+    except Exception as exc:
+        _provider_mark_unreachable('banca', exc)
+        raise
 
 
 def _banca_product(row):
@@ -2345,6 +2445,7 @@ def _reset_gord_runtime():
         _gord_catalog_cache.update(ts=0.0, items=[])
         _gord_last_balance_rub = None
         _gord_last_balance_ts = 0.0
+    _provider_clear_cooldown('gord')
 
 
 class GordClient:
@@ -2415,10 +2516,15 @@ def _refresh_gord_balance() -> Optional[float]:
     client = _get_gord_client()
     if not client:
         return None
-    data = client.get('/balance')
-    _gord_last_balance_rub = _parse_balance_rub(data)
-    _gord_last_balance_ts = time.time()
-    return _gord_last_balance_rub
+    try:
+        data = client.get('/balance')
+        _gord_last_balance_rub = _parse_balance_rub(data)
+        _gord_last_balance_ts = time.time()
+        _provider_mark_ok('gord')
+        return _gord_last_balance_rub
+    except Exception as exc:
+        _provider_mark_unreachable('gord', exc)
+        raise
 
 
 def _normalize_gord_items(raw: Any) -> List[Dict[str, Any]]:
@@ -2558,6 +2664,7 @@ def _reset_snow_runtime():
         _snow_catalog_cache.update(ts=0.0, items=[])
         _snow_last_balance_rub = None
         _snow_last_balance_ts = 0.0
+    _provider_clear_cooldown('snow')
 
 
 class SnowClient:
@@ -2611,10 +2718,15 @@ def _refresh_snow_balance() -> Optional[float]:
     client = _get_snow_client()
     if not client:
         return None
-    data = client.get('/me')
-    _snow_last_balance_rub = _parse_balance_rub(data)
-    _snow_last_balance_ts = time.time()
-    return _snow_last_balance_rub
+    try:
+        data = client.get('/me')
+        _snow_last_balance_rub = _parse_balance_rub(data)
+        _snow_last_balance_ts = time.time()
+        _provider_mark_ok('snow')
+        return _snow_last_balance_rub
+    except Exception as exc:
+        _provider_mark_unreachable('snow', exc)
+        raise
 
 
 def _normalize_snow_items(raw: Any) -> List[Dict[str, Any]]:
@@ -2748,6 +2860,323 @@ def _fulfill_snow_order(od: Dict[str, Any]) -> Dict[str, Any]:
     _snow_catalog_cache['ts'] = 0.0
     instruction = str(data.get('instruction') or '') if isinstance(data, dict) else ''
     return {'status': 'ready', 'values': values, 'cost_rub': cost_rub, 'instruction': instruction}
+
+
+_utcv_catalog_cache: Dict[str, Any] = {'ts': 0.0, 'items': []}
+_utcv_last_balance_rub: Optional[float] = None
+_utcv_last_balance_ts: float = 0.0
+_utcv_lock = threading.RLock()
+
+
+def _reset_utcv_runtime():
+    global _utcv_last_balance_rub, _utcv_last_balance_ts
+    with _utcv_lock:
+        _utcv_catalog_cache.update(ts=0.0, items=[])
+        _utcv_last_balance_rub = None
+        _utcv_last_balance_ts = 0.0
+    _provider_clear_cooldown('utcv')
+
+
+class UtcvClient:
+    def __init__(self, key: str, base_url: str = UTCV_BASE_URL, proxy_url: str = ''):
+        self.key = str(key or '').strip()
+        base = str(base_url or UTCV_BASE_URL).strip().rstrip('/')
+        if not base.endswith('/api/v1'):
+            base = base + '/api/v1'
+        self.base_url = base
+        self.proxy_url = str(proxy_url or '').strip()
+        self.proxies = _proxy_dict(self.proxy_url)
+
+    def request(self, method: str, path: str, body=None, params=None, timeout: Tuple[int, int] = (8, 60)):
+        headers = {'Authorization': f'Bearer {self.key}', 'Accept': 'application/json'}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        try:
+            response = requests.request(
+                method, self.base_url + path, headers=headers,
+                json=body, params=params, timeout=timeout, allow_redirects=False, proxies=self.proxies,
+            )
+        except requests.RequestException as exc:
+            raise BlumNetworkError(f'utcv shop: нет связи с магазином ({str(exc)[:120]})')
+        try:
+            payload = response.json()
+        except ValueError:
+            raise BlumNetworkError(f'utcv shop: HTTP {response.status_code}, не JSON')
+        if response.status_code not in (200, 201, 202):
+            code = 'UTCV_ERROR'
+            msg = ''
+            if isinstance(payload, dict):
+                err = payload.get('error')
+                if isinstance(err, dict):
+                    code = str(err.get('code') or code)
+                    msg = str(err.get('message') or '')
+                else:
+                    msg = str(payload.get('message') or payload.get('detail') or err or '')
+            reason = f'utcv shop: HTTP {response.status_code}' + (f' ({msg[:140]})' if msg else '')
+            if response.status_code in (400, 401, 402, 403, 404, 409, 422):
+                raise BlumApiError(response.status_code, code, reason, message_ru=reason)
+            raise BlumNetworkError(reason)
+        return response.status_code, payload
+
+    def get(self, path: str, params=None):
+        return self.request('GET', path, params=params)[1]
+
+
+def _get_utcv_client() -> Optional[UtcvClient]:
+    key = str(cfg_get('utcv_api_key') or '').strip()
+    base = str(cfg_get('utcv_base_url') or UTCV_BASE_URL).strip()
+    proxy = str(cfg_get('utcv_proxy') or '').strip()
+    return UtcvClient(key, base, proxy) if key else None
+
+
+def _parse_utcv_balance_rub(data: Any) -> float:
+    if isinstance(data, dict) and data.get('amount') is not None:
+        return round(float(data['amount']) / 100.0, 2)
+    return _parse_balance_rub(data)
+
+
+def _refresh_utcv_balance() -> Optional[float]:
+    global _utcv_last_balance_rub, _utcv_last_balance_ts
+    client = _get_utcv_client()
+    if not client:
+        return None
+    try:
+        data = client.get('/balance')
+        _utcv_last_balance_rub = _parse_utcv_balance_rub(data)
+        _utcv_last_balance_ts = time.time()
+        _provider_mark_ok('utcv')
+        return _utcv_last_balance_rub
+    except Exception as exc:
+        _provider_mark_unreachable('utcv', exc)
+        raise
+
+
+def _normalize_utcv_products(raw_products: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    for p in raw_products:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get('id') or '').strip()
+        if not pid:
+            continue
+        ptitle = str(p.get('title') or f'Товар {pid}').strip()
+        pcat = str(p.get('category') or 'utcv shop').strip() or 'utcv shop'
+        auto_del = bool(p.get('automatic_delivery', True))
+        variants = p.get('variants') if isinstance(p.get('variants'), list) else []
+        for v in variants:
+            if not isinstance(v, dict):
+                continue
+            vid = str(v.get('id') or '').strip()
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            vlabel = str(v.get('label') or '').strip()
+            if vlabel and len(variants) > 1:
+                full_title = f'{ptitle} — {vlabel}'
+            elif vlabel and vlabel.lower() not in ptitle.lower():
+                full_title = f'{ptitle} ({vlabel})'
+            else:
+                full_title = ptitle
+            amt_kop = v.get('amount')
+            price_rub = round(float(amt_kop) / 100.0, 2) if amt_kop is not None else 0.0
+            stock_raw = v.get('stock')
+            stock = None if stock_raw is None else max(0, int(stock_raw))
+            in_stock = True if stock is None else stock > 0
+            rows.append({
+                'id': vid,
+                'product_id': pid,
+                'variant_id': vid,
+                'title': full_title,
+                'category': pcat,
+                'price': price_rub,
+                'amount_kop': int(amt_kop) if amt_kop is not None else None,
+                'stock': stock,
+                'in_stock': in_stock,
+                'requirements': list(v.get('requirements') or []),
+                'automatic_delivery': auto_del,
+                'raw': p,
+                'raw_variant': v,
+            })
+    return rows
+
+
+def _get_utcv_catalog_cached(max_age: float = 60.0) -> List[Dict[str, Any]]:
+    client = _get_utcv_client()
+    if not client:
+        raise BlumNetworkError('utcv shop: API-ключ не задан')
+    with _utcv_lock:
+        if max_age > 0 and time.time() - _utcv_catalog_cache['ts'] < max_age:
+            return list(_utcv_catalog_cache['items'])
+    all_products: List[Dict[str, Any]] = []
+    cursor = None
+    offset = 0
+    for _ in range(25):
+        params: Dict[str, Any] = {'limit': 100}
+        if cursor:
+            params['cursor'] = cursor
+            params['offset'] = 0
+        else:
+            params['offset'] = offset
+        page = client.get('/products', params=params)
+        batch = page.get('items') if isinstance(page, dict) else []
+        if not isinstance(batch, list) or not batch:
+            break
+        all_products.extend(batch)
+        next_cursor = page.get('next_cursor') if isinstance(page, dict) else None
+        next_offset = page.get('next_offset') if isinstance(page, dict) else None
+        if next_cursor:
+            cursor = str(next_cursor)
+        elif next_offset is not None and int(next_offset) > offset:
+            offset = int(next_offset)
+        else:
+            break
+    items = _normalize_utcv_products(all_products)
+    with _utcv_lock:
+        _utcv_catalog_cache.update(ts=time.time(), items=items)
+    return items
+
+
+def _utcv_product_by_id(item_id: Any, max_age: float = 60.0) -> Optional[Dict[str, Any]]:
+    key = str(item_id or '').strip()
+    if not key:
+        return None
+    items = _get_utcv_catalog_cached(max_age)
+    for it in items:
+        if it['id'] == key or it['variant_id'] == key or it['product_id'] == key or f"{it['product_id']}::{it['variant_id']}" == key:
+            return it
+    return None
+
+
+def _utcv_stock(item: Optional[Dict[str, Any]], qty: int = 1) -> Tuple[bool, Optional[int]]:
+    if item is None:
+        return False, 0
+    return _product_stock_info(item)
+
+
+def _utcv_delivery_values(delivery: Any, client: Optional[UtcvClient] = None, order_id: str = '') -> List[str]:
+    values: List[str] = []
+    if isinstance(delivery, dict):
+        text = str(delivery.get('text') or '').strip()
+        if text:
+            values.append(text)
+        details = delivery.get('details')
+        if isinstance(details, dict):
+            login = str(details.get('login') or '').strip()
+            pwd = str(details.get('password') or '').strip()
+            phone = str(details.get('phone') or '').strip()
+            parts = []
+            if login and pwd:
+                parts.append(f'{login}:{pwd}')
+            elif login:
+                parts.append(f'Логин: {login}')
+            if phone:
+                parts.append(f'Телефон: {phone}')
+            for k in ('authKey', 'userId', 'dcId'):
+                if details.get(k) is not None and str(details.get(k)).strip():
+                    parts.append(f'{k}: {details.get(k)}')
+            if parts:
+                values.append('\n'.join(parts))
+        if not values and delivery.get('has_files') and client and order_id:
+            try:
+                fobj = client.get(f'/orders/{order_id}/files')
+                if isinstance(fobj, dict) and fobj.get('content'):
+                    raw_bytes = base64.b64decode(str(fobj['content']))
+                    decoded = raw_bytes.decode('utf-8', errors='replace').strip()
+                    if decoded:
+                        values.append(decoded)
+            except Exception:
+                pass
+    return values
+
+
+def _fulfill_utcv_order(od: Dict[str, Any]) -> Dict[str, Any]:
+    client = _get_utcv_client()
+    if not client:
+        raise BlumApiError(0, 'NO_API_KEY', 'utcv shop: API-ключ не задан', message_ru='utcv shop: API-ключ не задан')
+    item_key = str(od.get('product_id') or '').strip()
+    qty = int(od.get('qty', 1) or 1)
+    max_qty = max(1, int(cfg_get('max_order_qty') or 50))
+    if qty > max_qty:
+        raise BlumApiError(0, 'QTY_LIMIT', f'utcv shop: запрошено {qty} шт., лимит {max_qty} шт.')
+    item = _utcv_product_by_id(item_key, max_age=0.0)
+    if not item:
+        raise BlumApiError(404, 'PRODUCT_NOT_FOUND', 'utcv shop: товар не найден', message_ru='utcv shop: товар не найден')
+    pid = item['product_id']
+    vid = item['variant_id']
+    quote = client.get(f'/products/{pid}/availability', params={'variant_id': vid, 'quantity': qty})
+    if not isinstance(quote, dict) or not quote.get('available'):
+        raise BlumApiError(409, 'OUT_OF_STOCK', 'utcv shop: товар недоступен', message_ru='utcv shop: нет в наличии')
+    q_stock = quote.get('stock')
+    if q_stock is not None and int(q_stock) < qty:
+        raise BlumApiError(409, 'OUT_OF_STOCK', 'utcv shop: нет нужного количества', message_ru='utcv shop: нет нужного количества')
+    expected_kop = quote.get('amount')
+    if expected_kop is None:
+        unit_kop = item.get('amount_kop') if item.get('amount_kop') is not None else int(round(float(item.get('price') or 0.0) * 100))
+        expected_kop = int(unit_kop) * qty
+    expected_kop = int(expected_kop)
+    est_cost = round(expected_kop / 100.0, 2)
+    if cfg_get('loss_protection') and est_cost > 0:
+        rev = float(od.get('price_rub') or 0.0)
+        margin = float(cfg_get('loss_min_margin_percent') or 0.0)
+        if str(od.get('currency') or '').lower() in ('', 'rub', '₽') and rev > 0 and rev < est_cost * (1.0 + margin / 100.0):
+            raise BlumApiError(0, 'LOSS_BLOCK', f'utcv shop: закупка {est_cost:.2f} ₽, продажа {rev:.2f} ₽')
+    req_id = od.get('utcv_req_id') or ('fp-utcv-' + hashlib.sha256(f'{od["order_id"]}:{pid}:{vid}:{qty}'.encode()).hexdigest()[:32])
+    with _orders_lock:
+        od['utcv_req_id'] = req_id
+        _save_orders_state()
+    req_body: Dict[str, Any] = {
+        'product_id': pid,
+        'variant_id': vid,
+        'quantity': qty,
+        'request_id': req_id,
+        'expected_amount': expected_kop,
+    }
+    cust_data = str(od.get('customer_data') or '').strip()
+    reqs = item.get('requirements') or []
+    if cust_data and reqs:
+        params_obj: Dict[str, Any] = {}
+        if 'invite' in reqs:
+            params_obj['invite'] = cust_data
+        elif 'target' in reqs:
+            params_obj['target'] = cust_data
+        if params_obj:
+            req_body['parameters'] = params_obj
+    try:
+        _, order_data = client.request('POST', '/orders', body=req_body, timeout=(10, 90))
+    except BlumNetworkError:
+        try:
+            order_data = client.get('/orders/by-request', params={'request_id': req_id})
+        except Exception:
+            raise
+    utcv_oid = str((order_data or {}).get('id') or '').strip()
+    st = str((order_data or {}).get('status') or '').strip().lower()
+    if utcv_oid and st in ('pending', 'processing'):
+        deadline = time.time() + ORDER_POLL_MAX_SEC
+        while time.time() < deadline:
+            if _stop_event.wait(3.0):
+                raise BlumNetworkError('utcv shop: плагин остановлен')
+            order_data = client.get(f'/orders/{utcv_oid}/status')
+            st = str((order_data or {}).get('status') or '').strip().lower()
+            if st in ('delivered', 'partial'):
+                break
+            if st == 'refunded':
+                raise BlumApiError(409, 'UTCV_REFUNDED', 'utcv shop: магазин вернул деньги — товар не выдан')
+            if st in ('rejected', 'expired', 'review'):
+                raise BlumApiError(409, 'UTCV_FAILED', f'utcv shop: заказ не выполнен ({st})')
+    if st == 'refunded':
+        raise BlumApiError(409, 'UTCV_REFUNDED', 'utcv shop: магазин вернул деньги — товар не выдан')
+    if st in ('rejected', 'expired', 'review'):
+        raise BlumApiError(409, 'UTCV_FAILED', f'utcv shop: заказ не выполнен ({st})')
+    if not utcv_oid or st not in ('delivered', 'partial'):
+        raise BlumNetworkError('utcv shop: магазин не выдал товар за отведённое время')
+    delivery = client.get(f'/orders/{utcv_oid}/delivery')
+    values = _utcv_delivery_values(delivery, client=client, order_id=utcv_oid)
+    if not values:
+        raise BlumNetworkError('utcv shop: пустая выдача от магазина')
+    cost_rub = round(int(order_data['amount']) / 100.0, 2) if isinstance(order_data, dict) and order_data.get('amount') is not None else est_cost
+    _utcv_catalog_cache['ts'] = 0.0
+    return {'status': 'ready', 'values': values, 'cost_rub': cost_rub, 'instruction': ''}
 
 
 
@@ -3098,6 +3527,8 @@ def _binding_source_stock(binding: Dict[str, Any], max_age: float = 60.0) -> Tup
         return _gord_stock(_gord_product_by_id(int(binding.get('product_id') or 0), max_age), _binding_qty_per_unit(binding))
     if provider == 'snow':
         return _snow_stock(_snow_product_by_id(int(binding.get('product_id') or 0), max_age), _binding_qty_per_unit(binding))
+    if provider == 'utcv':
+        return _utcv_stock(_utcv_product_by_id(binding.get('product_id'), max_age), _binding_qty_per_unit(binding))
     if provider == 'r1x':
         code = str(binding.get('product_code') or '').strip()
         if not code:
@@ -3144,6 +3575,13 @@ def _binding_effective_stock_cached(binding: Dict[str, Any]) -> Optional[int]:
             return None
         ok, stock = _snow_stock(item, _binding_qty_per_unit(binding))
         return 0 if not ok else (_unlimited_stock_amount() if stock is None else stock // _binding_qty_per_unit(binding))
+    if provider == 'utcv':
+        ukey = str(binding.get('product_id') or '').strip()
+        item = next((i for i in _utcv_catalog_cache['items'] if i['id'] == ukey or i['variant_id'] == ukey or i['product_id'] == ukey), None)
+        if item is None:
+            return None
+        ok, stock = _utcv_stock(item, _binding_qty_per_unit(binding))
+        return 0 if not ok else (_unlimited_stock_amount() if stock is None else stock // _binding_qty_per_unit(binding))
     if provider == 'r1x':
         code = str(binding.get('product_code') or '').strip()
         if not code:
@@ -3179,6 +3617,7 @@ def _provider_balance_cache(provider):
         'banca': (_banca_last_balance_ts, _banca_last_balance_rub),
         'gord': (_gord_last_balance_ts, _gord_last_balance_rub),
         'snow': (_snow_last_balance_ts, _snow_last_balance_rub),
+        'utcv': (_utcv_last_balance_ts, _utcv_last_balance_rub),
         'r1x': (_r1x_last_balance_ts, _r1x_last_balance_rub),
         'blum': (_last_balance_ts, _last_balance_rub),
     }[provider]
@@ -3189,6 +3628,7 @@ def _store_functions(provider):
         'banca': (_get_banca_client, _banca_product_by_id, _banca_stock, _refresh_banca_balance, _banca_catalog_cache),
         'gord': (_get_gord_client, _gord_product_by_id, _gord_stock, _refresh_gord_balance, _gord_catalog_cache),
         'snow': (_get_snow_client, _snow_product_by_id, _snow_stock, _refresh_snow_balance, _snow_catalog_cache),
+        'utcv': (_get_utcv_client, _utcv_product_by_id, _utcv_stock, _refresh_utcv_balance, _utcv_catalog_cache),
     }[provider]
 
 
@@ -3201,9 +3641,10 @@ def _binding_balance_limit(
         return (None, None, None)
     provider = _provider_code(binding.get('api_provider'))
     qty = _binding_qty_per_unit(binding)
-    if provider in ('banca', 'gord', 'snow'):
+    if provider in ('banca', 'gord', 'snow', 'utcv'):
         _, lookup, stock_info, _, _ = _store_functions(provider)
-        item = lookup(int(binding.get('product_id') or 0), max_age)
+        pid_val = str(binding.get('product_id') or '').strip() if provider == 'utcv' else int(binding.get('product_id') or 0)
+        item = lookup(pid_val, max_age)
         if not item or not stock_info(item, qty)[0]:
             return (None, None, None)
         unit_cost = item['price']
@@ -3245,6 +3686,8 @@ def _binding_tag_ref(binding: Dict[str, Any]) -> str:
         raw = 'db-' + str(binding.get('database_id') or '')
     elif provider in ('banca', 'gord', 'snow'):
         raw = provider + '-' + str(int(binding.get('product_id') or 0))
+    elif provider == 'utcv':
+        raw = 'utcv-' + str(binding.get('product_id') or '')
     elif provider == 'r1x':
         raw = str(binding.get('product_code') or '')
     else:
@@ -3869,7 +4312,7 @@ def _find_binding(order, event) -> Tuple[Optional[str], Optional[Dict[str, Any]]
         if tag_lot_id and tag_lot_id in bindings:
             _log_event('binding_match', order_id=oid or '?', lot_id=tag_lot_id, source='description_lot_tag')
             return (tag_lot_id, bindings[tag_lot_id], full_order)
-        if re.fullmatch(r'(?:banca|snow|gord)-[0-9]+|db-[a-f0-9]{12}', tag_ref):
+        if re.fullmatch(r'(?:banca|snow|gord)-[0-9]+|utcv-[A-Za-z0-9_]+|db-[a-f0-9]{12}', tag_ref):
             matches = [(k, b) for k, b in bindings.items() if _binding_tag_ref(b) == tag_ref]
         elif tag_ref.isdigit():
             pid = int(tag_ref)
@@ -4079,6 +4522,8 @@ def _fulfill_api_order(od: Dict[str, Any]) -> Dict[str, Any]:
         return _fulfill_gord_order(od)
     if prov == 'snow':
         return _fulfill_snow_order(od)
+    if prov == 'utcv':
+        return _fulfill_utcv_order(od)
     if prov == 'r1x':
         return _fulfill_r1x_order(od)
     client = _get_client()
@@ -4509,6 +4954,13 @@ def _process_order_work(oid: str) -> None:
                 bal = _refresh_snow_balance()
                 if bal is not None:
                     bal_txt = f'\n💰 Баланс Snow Shop: {_fmt_rub(bal)}'
+            except Exception:
+                pass
+        elif provider == 'utcv':
+            try:
+                bal = _refresh_utcv_balance()
+                if bal is not None:
+                    bal_txt = f'\n💰 Баланс utcv shop: {_fmt_rub(bal)}'
             except Exception:
                 pass
         elif provider == 'r1x':
@@ -5023,7 +5475,8 @@ def _balance_loop(stop_event: Optional[threading.Event] = None, generation: Opti
         if not cfg_get('plugin_enabled'):
             continue
         threshold = float(cfg_get('low_balance_threshold_rub') or 0.0)
-        if _get_client() is not None:
+        if _get_client() is not None and not _provider_in_cooldown('blum'):
+            was_alerted = bool((_provider_health.get('blum') or {}).get('alerted'))
             try:
                 bal = _refresh_balance()
                 if bal is not None and threshold > 0:
@@ -5039,8 +5492,10 @@ def _balance_loop(stop_event: Optional[threading.Event] = None, generation: Opti
                         _notify_admin(f'✅ Баланс BLUM Store восстановлен: {_fmt_rub(bal)}', etype='low_balance')
             except Exception as e:
                 logger.warning(f'{LP} balance loop (blum): {e}')
-                _notify_admin(f'⚠️ <b>Ошибка проверки баланса BLUM Store</b>\n{_esc(str(e)[:280])}', etype='error')
-        if _get_r1x_client() is not None:
+                if not was_alerted:
+                    _notify_admin(f'⚠️ <b>BLUM Store недоступен</b> (повтор через 1 ч.)\n{_esc(str(e)[:280])}', etype='error')
+        if _get_r1x_client() is not None and not _provider_in_cooldown('r1x'):
+            was_alerted = bool((_provider_health.get('r1x') or {}).get('alerted'))
             try:
                 rbal = _refresh_r1x_balance()
                 if rbal is not None and threshold > 0:
@@ -5056,10 +5511,10 @@ def _balance_loop(stop_event: Optional[threading.Event] = None, generation: Opti
                         _notify_admin(f'✅ Баланс R1X3ZYY восстановлен: {_fmt_rub(rbal)}', etype='low_balance')
             except Exception as e:
                 logger.warning(f'{LP} balance loop (r1x): {e}')
-                _notify_admin(f'⚠️ <b>Ошибка проверки баланса R1X3ZYY</b>\n{_esc(str(e)[:280])}', etype='error')
+                if not was_alerted:
+                    _notify_admin(f'⚠️ <b>R1X3ZYY недоступен</b> (повтор через 1 ч.)\n{_esc(str(e)[:280])}', etype='error')
 
-
-        if _get_banca_client() is not None:
+        if _get_banca_client() is not None and not _provider_in_cooldown('banca'):
             try:
                 bal = _refresh_banca_balance()
                 low = bal is not None and threshold > 0 and bal < threshold
@@ -5068,6 +5523,24 @@ def _balance_loop(stop_event: Optional[threading.Event] = None, generation: Opti
                     _notify_admin(f'{"⚠️ Низкий баланс" if low else "✅ Баланс восстановлен"} BancaStore: {_fmt_rub(bal)}', etype='low_balance')
             except Exception as e:
                 logger.warning('%s BancaStore balance: %s', LP, e)
+
+        if _get_gord_client() is not None and not _provider_in_cooldown('gord'):
+            try:
+                _refresh_gord_balance()
+            except Exception as e:
+                logger.warning('%s Gord Store balance: %s', LP, e)
+
+        if _get_snow_client() is not None and not _provider_in_cooldown('snow'):
+            try:
+                _refresh_snow_balance()
+            except Exception as e:
+                logger.warning('%s Snow Shop balance: %s', LP, e)
+
+        if _get_utcv_client() is not None and not _provider_in_cooldown('utcv'):
+            try:
+                _refresh_utcv_balance()
+            except Exception as e:
+                logger.warning('%s utcv shop balance: %s', LP, e)
 
 
 def _stock_check_once() -> None:
@@ -5091,9 +5564,12 @@ def _stock_check_once() -> None:
             for b in bindings.values() if str(b.get('delivery_mode') or 'api') == 'api'
         }
         for provider in providers:
+            if _provider_in_cooldown(provider):
+                balances[provider] = None
+                continue
             try:
                 now = time.time()
-                if provider in ('banca', 'gord', 'snow'):
+                if provider in ('banca', 'gord', 'snow', 'utcv'):
                     ts, cached = _provider_balance_cache(provider)
                     balances[provider] = cached if ts and now - ts <= 45 else _store_functions(provider)[3]()
                 elif provider == 'r1x':
@@ -5112,13 +5588,16 @@ def _stock_check_once() -> None:
                         balances[provider] = _refresh_balance()
             except Exception as exc:
                 balances[provider] = None
-                logger.warning('%s Проверка баланса %s: %s', LP, provider, exc)
+                _provider_mark_unreachable(provider, exc)
+                logger.warning('%s Проверка баланса %s: %s (пауза 1 ч.)', LP, provider, exc)
 
     for lot_id, binding in bindings.items():
         if _stop_event.is_set() or time.time() < _lot_retry_at:
             break
         mode = str(binding.get('delivery_mode') or 'api')
         provider = _provider_code(binding.get('api_provider'))
+        if mode == 'api' and _provider_in_cooldown(provider):
+            continue
         try:
             source_effective = _binding_effective_stock(binding, max_age=30.0)
             in_stock, raw_stock = _binding_source_stock(binding, max_age=30.0)
@@ -5453,66 +5932,31 @@ def _delete_plugin_from_disk(chat_id, message_id=None) -> None:
 
 def _menu_main(chat_id, message_id=None, live_balance: bool = False) -> None:
     blum_key = str(cfg_get('api_key') or '').strip()
-    blum_status = '🟢 работает'
+    blum_status = _provider_status_badge('blum', bool(blum_key), _last_balance_rub is not None)
     blum_bal_txt = '—'
-    if not blum_key:
-        blum_status = '⚪️ ключ не задан'
-    elif live_balance:
-        try:
-            _refresh_balance()
-        except Exception as e:
-            blum_status = f'🔴 недоступен ({_esc(str(e)[:32])})'
     if _last_balance_rub is not None:
         age_min = int((time.time() - _last_balance_ts) / 60)
         blum_bal_txt = _fmt_rub(_last_balance_rub) + (f' ({age_min} мин назад)' if age_min > 1 else '')
 
     r1x_ok = bool(str(cfg_get('r1x_api_key') or '').strip() and str(cfg_get('r1x_api_secret') or '').strip())
-    r1x_status = '🟢 работает'
+    r1x_status = _provider_status_badge('r1x', r1x_ok, _r1x_last_balance_rub is not None)
     r1x_bal_txt = '—'
-    if not r1x_ok:
-        r1x_status = '⚪️ ключи не заданы'
-    elif live_balance:
-        try:
-            _refresh_r1x_balance()
-        except Exception as e:
-            r1x_status = f'🔴 недоступен ({_esc(str(e)[:32])})'
     if _r1x_last_balance_rub is not None:
         r1x_bal_txt = _fmt_rub(_r1x_last_balance_rub)
         if _r1x_last_balance_usd is not None:
             r1x_bal_txt += f' (${_r1x_last_balance_usd:.2f})'
 
-    banca_status = '⚪️ ключ не задан'
-    if _get_banca_client():
-        banca_status = '🟢 ключ задан'
-        if live_balance:
-            try:
-                _refresh_banca_balance()
-                banca_status = '🟢 работает'
-            except Exception:
-                banca_status = '🔴 недоступен'
+    banca_status = _provider_status_badge('banca', _get_banca_client() is not None, _banca_last_balance_rub is not None)
     banca_bal = _fmt_rub(_banca_last_balance_rub) if _banca_last_balance_rub is not None else '—'
 
-    gord_status = '⚪️ ключ не задан'
-    if _get_gord_client():
-        gord_status = '🟢 ключ задан'
-        if live_balance:
-            try:
-                _refresh_gord_balance()
-                gord_status = '🟢 работает'
-            except Exception:
-                gord_status = '🔴 недоступен'
+    gord_status = _provider_status_badge('gord', _get_gord_client() is not None, _gord_last_balance_rub is not None)
     gord_bal = _fmt_rub(_gord_last_balance_rub) if _gord_last_balance_rub is not None else '—'
 
-    snow_status = '⚪️ ключ не задан'
-    if _get_snow_client():
-        snow_status = '🟢 ключ задан'
-        if live_balance:
-            try:
-                _refresh_snow_balance()
-                snow_status = '🟢 работает'
-            except Exception:
-                snow_status = '🔴 недоступен'
+    snow_status = _provider_status_badge('snow', _get_snow_client() is not None, _snow_last_balance_rub is not None)
     snow_bal = _fmt_rub(_snow_last_balance_rub) if _snow_last_balance_rub is not None else '—'
+
+    utcv_status = _provider_status_badge('utcv', _get_utcv_client() is not None, _utcv_last_balance_rub is not None)
+    utcv_bal = _fmt_rub(_utcv_last_balance_rub) if _utcv_last_balance_rub is not None else '—'
 
     with _bindings_lock:
         total = len(_bindings)
@@ -5525,6 +5969,7 @@ def _menu_main(chat_id, message_id=None, live_balance: bool = False) -> None:
         f'• BancaStore: <b>{banca_status}</b> · <code>{banca_bal}</code>\n'
         f'• Gord Store: <b>{gord_status}</b> · <code>{gord_bal}</code>\n'
         f'• Snow Shop: <b>{snow_status}</b> · <code>{snow_bal}</code>\n'
+        f'• utcv shop: <b>{utcv_status}</b> · <code>{utcv_bal}</code>\n'
         f'• Лоты: <code>{active}/{total}</code> активных привязок\n'
         f'• Заказов выдано: <code>{stats["total_orders"]}</code>\n\n'
         'Выберите раздел:'
@@ -5545,6 +5990,7 @@ def _menu_account(chat_id, message_id=None, refresh: bool = False) -> None:
     r1x_sec = str(cfg_get('r1x_api_secret') or '').strip()
     gord_key = str(cfg_get('gord_api_key') or '').strip()
     snow_key = str(cfg_get('snow_api_key') or '').strip()
+    utcv_key = str(cfg_get('utcv_api_key') or '').strip()
     if refresh:
         if blum_key:
             try:
@@ -5571,6 +6017,11 @@ def _menu_account(chat_id, message_id=None, refresh: bool = False) -> None:
                 _refresh_snow_balance()
             except Exception:
                 pass
+        if _get_utcv_client():
+            try:
+                _refresh_utcv_balance()
+            except Exception:
+                pass
     banca_bal = _fmt_rub(_banca_last_balance_rub) if _banca_last_balance_rub is not None else '—'
     blum_bal = _fmt_rub(_last_balance_rub) if _last_balance_rub is not None else '—'
     r1x_bal = _fmt_rub(_r1x_last_balance_rub) if _r1x_last_balance_rub is not None else '—'
@@ -5578,19 +6029,21 @@ def _menu_account(chat_id, message_id=None, refresh: bool = False) -> None:
         r1x_bal += f' (${_r1x_last_balance_usd:.2f})'
     gord_bal = _fmt_rub(_gord_last_balance_rub) if _gord_last_balance_rub is not None else '—'
     snow_bal = _fmt_rub(_snow_last_balance_rub) if _snow_last_balance_rub is not None else '—'
+    utcv_bal = _fmt_rub(_utcv_last_balance_rub) if _utcv_last_balance_rub is not None else '—'
     text = (
         '🏪 <b>API-магазины</b>\n\n'
         f'🌐 <b>BLUM Store</b> · {_mask_key(blum_key)} · {blum_bal}\n'
         f'⚡ <b>R1X3ZYY</b> · {_mask_key(r1x_key)} · {r1x_bal}\n'
         f'🏦 <b>BancaStore</b> · {_esc(_mask_key(cfg_get("banca_api_key")))} · {banca_bal}\n'
         f'🛒 <b>Gord Store</b> · {_esc(_mask_key(gord_key))} · {gord_bal}\n'
-        f'❄️ <b>Snow Shop</b> · {_esc(_mask_key(snow_key))} · {snow_bal}\n\n'
+        f'❄️ <b>Snow Shop</b> · {_esc(_mask_key(snow_key))} · {snow_bal}\n'
+        f'💠 <b>utcv shop</b> · {_esc(_mask_key(utcv_key))} · {utcv_bal}\n\n'
         'Выберите сервис для настройки:'
     )
     rows = [
         [('🌐 BLUM Store', 'bs_prov:blum'), ('⚡ R1X3ZYY', 'bs_prov:r1x')],
         [('🏦 BancaStore', 'bs_prov:banca'), ('🛒 Gord Store', 'bs_prov:gord')],
-        [('❄️ Snow Shop', 'bs_prov:snow')],
+        [('❄️ Snow Shop', 'bs_prov:snow'), ('💠 utcv shop', 'bs_prov:utcv')],
         [('🔄 Обновить балансы', 'bs_account_refresh')],
         [('🔙 Назад', 'bs_main')],
     ]
@@ -5718,6 +6171,36 @@ def _menu_snow_account(chat_id, message_id=None, refresh=False):
     _tg_edit(chat_id, message_id, text, _make_kb(rows)) if message_id else _tg_send(chat_id, text, _make_kb(rows))
 
 
+def _menu_utcv_account(chat_id, message_id=None, refresh=False):
+    key = str(cfg_get('utcv_api_key') or '').strip()
+    proxy = str(cfg_get('utcv_proxy') or '').strip()
+    info = ''
+    if refresh:
+        if not key:
+            info = '\n❌ API-ключ не задан'
+        else:
+            try:
+                _refresh_utcv_balance()
+                info = '\n✅ API работает'
+            except Exception as e:
+                info = '\n❌ ' + _esc(str(e)[:220])
+    bal = _fmt_rub(_utcv_last_balance_rub) if _utcv_last_balance_rub is not None else '—'
+    text = (
+        '💠 <b>utcv shop API</b>\n\n'
+        f'🔑 API-ключ: <code>{_esc(_mask_key(key))}</code>\n'
+        f'💰 Баланс: <b>{bal}</b>\n'
+        f'🌐 Прокси: <code>{_esc(_mask_proxy_url(proxy))}</code>{info}'
+    )
+    rows = [
+        [('✏️ Изменить ключ' if key else '🔑 Вписать ключ', 'bs_utcv_key')],
+        [('🩺 Проверка API', 'bs_utcv_refresh'), ('🌐 Поставить прокси', 'bs_proxy:utcv')],
+    ]
+    if key:
+        rows.append([('🗑 Удалить API-ключ', 'bs_utcv_del_ask')])
+    rows.append([('🔙 К API-магазинам', 'bs_account')])
+    _tg_edit(chat_id, message_id, text, _make_kb(rows)) if message_id else _tg_send(chat_id, text, _make_kb(rows))
+
+
 def _menu_gord_catalog(chat_id, message_id=None, page=0, lot_id=None, refresh=False):
     back = f'bs_lot_pick:{lot_id}' if lot_id else 'bs_prov:gord'
     prefix = f'bs_gord_pick:{lot_id}:' if lot_id else 'bs_gord_cat:'
@@ -5809,6 +6292,57 @@ def _configure_lot_snow(lot_id, pid):
         binding = _normalize_binding({
             'api_provider': 'snow', 'product_id': int(pid), 'product_title': item['title'],
             'category': item.get('category') or 'Snow Shop',
+            'lot_name': lot.get('title') or old.get('lot_name') or f'LOT {lot_id}',
+            'enabled': old.get('enabled', True), 'delivery_mode': 'api', 'qty_per_unit': qty,
+            'created_at': old.get('created_at') or _now_str(),
+        })
+        _bindings[str(lot_id)] = binding
+        _save_bindings()
+    _sync_binding_stock(str(lot_id), binding, force=True, write_tag=True)
+    _request_stock_check()
+    return binding
+
+
+def _menu_utcv_catalog(chat_id, message_id=None, page=0, lot_id=None, refresh=False):
+    back = f'bs_lot_pick:{lot_id}' if lot_id else 'bs_prov:utcv'
+    prefix = f'bs_utcv_pick:{lot_id}:' if lot_id else 'bs_utcv_cat:'
+    rows = []
+    lines = ['💠 <b>Каталог utcv shop</b>']
+    try:
+        items = _get_utcv_catalog_cached(0 if refresh else 60)
+        pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = max(0, min(int(page), pages - 1))
+        lines.append(f'Товаров: {len(items)} · страница {page+1}/{pages}\n')
+        for item in items[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
+            vid = item['id']
+            title = item['title']
+            lines.append(f'• <code>{vid}</code> {_esc(title[:120])} — {_fmt_rub(item["price"])} · {_format_stock_badge(item)}')
+            if lot_id:
+                rows.append([(f'{title}'[:60], f'bs_utcv_bind:{lot_id}:{vid}')])
+        nav = []
+        if page > 0:
+            nav.append(('⬅️', prefix + str(page-1)))
+        if page + 1 < pages:
+            nav.append(('➡️', prefix + str(page+1)))
+        if nav:
+            rows.append(nav)
+    except Exception as e:
+        lines.append('❌ ' + _esc(str(e)[:250]))
+    rows.extend([[('🔄 Обновить', f'bs_utcv_pick_ref:{lot_id}' if lot_id else 'bs_utcv_cat_ref')], [('🔙 Назад', back)]])
+    _tg_edit(chat_id, message_id, '\n'.join(lines), _make_kb(rows)) if message_id else _tg_send(chat_id, '\n'.join(lines), _make_kb(rows))
+
+
+def _configure_lot_utcv(lot_id, vid):
+    item = _utcv_product_by_id(str(vid), 0)
+    if not item:
+        raise ValueError('Товар utcv shop не найден')
+    with _bindings_lock:
+        old = _normalize_binding(_bindings.get(str(lot_id)) or {})
+        lot = next((x for x in _cached_funpay_lots() if str(x.get('lot_id')) == str(lot_id)), {})
+        qty = max(1, min(int(cfg_get('max_order_qty') or 50), _binding_qty_per_unit(old)))
+        binding = _normalize_binding({
+            'api_provider': 'utcv', 'product_id': str(item['id']), 'product_title': item['title'],
+            'category': item.get('category') or 'utcv shop',
             'lot_name': lot.get('title') or old.get('lot_name') or f'LOT {lot_id}',
             'enabled': old.get('enabled', True), 'delivery_mode': 'api', 'qty_per_unit': qty,
             'created_at': old.get('created_at') or _now_str(),
@@ -6459,7 +6993,7 @@ def _menu_lot_settings(chat_id, message_id=None, page: int = 0, section: str = '
         state = '🟢' if lot.get('active', True) else '🔴'
         b = mappings.get(lot_id)
         if b:
-            prov_ic = '🗃' if b.get('delivery_mode') == 'database' else ({'r1x': '⚡', 'banca': '🏦', 'gord': '🛒', 'snow': '❄️', 'blum': '🌐'}[_provider_code(b.get('api_provider'))])
+            prov_ic = '🗃' if b.get('delivery_mode') == 'database' else ({'r1x': '⚡', 'banca': '🏦', 'gord': '🛒', 'snow': '❄️', 'utcv': '💠', 'blum': '🌐'}[_provider_code(b.get('api_provider'))])
             qty_s = f'×{_binding_qty_per_unit(b)}'
             title = str(lot.get('title') or f'LOT {lot_id}')[:23]
             btn_txt = f'{state} {prov_ic} {title} · {qty_s}'
@@ -6479,7 +7013,8 @@ def _menu_lot_settings(chat_id, message_id=None, page: int = 0, section: str = '
         rows.append(nav)
     rows.append([('🌐 Каталог BLUM', 'bs_cat:0'), ('⚡ Каталог R1X', 'bs_r1x_cat:0')])
     rows.append([('🏦 Каталог BancaStore', 'bs_banca_cat:0'), ('🛒 Каталог Gord', 'bs_gord_cat:0')])
-    rows.append([('❄️ Каталог Snow', 'bs_snow_cat:0'), ('🙈 Категории BLUM', 'bs_hidecats')])
+    rows.append([('❄️ Каталог Snow', 'bs_snow_cat:0'), ('💠 Каталог utcv', 'bs_utcv_cat:0')])
+    rows.append([('🙈 Категории BLUM', 'bs_hidecats')])
     rows.append([('🔙 Назад', 'bs_main')])
     _tg_edit(chat_id, message_id, text, _make_kb(rows)) if message_id else _tg_send(chat_id, text, _make_kb(rows))
 
@@ -6521,12 +7056,15 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             source = f"🗃 <b>{_esc(db['name'])}</b> — {_esc(db['product_title'])}" if db else '🗃 <i>база не найдена</i>'
             lines.append('• Режим: <b>🗃 Локальная база</b>')
             lines.append(f'• Источник: {source}')
-        elif provider in ('banca', 'gord', 'snow'):
-            pid = int(binding.get('product_id') or 0)
-            icon = {'banca':'🏦', 'gord':'🛒', 'snow':'❄️'}[provider]
+        elif provider in ('banca', 'gord', 'snow', 'utcv'):
+            pid = str(binding.get('product_id') or '').strip() if provider == 'utcv' else int(binding.get('product_id') or 0)
+            icon = {'banca':'🏦', 'gord':'🛒', 'snow':'❄️', 'utcv':'💠'}[provider]
             lines.append(f'• Режим: <b>{icon} Автозакупка {_provider_label(provider)} API</b>')
-            lines.append(f"• Товар: <b>{_esc(binding.get('product_title'))}</b> (ID <code>{pid}</code>)")
-            item = next((i for i in _store_functions(provider)[4]['items'] if int(i['id']) == pid), None)
+            lines.append(f"• Товар: <b>{_esc(binding.get('product_title'))}</b> (ID <code>{_esc(pid)}</code>)")
+            if provider == 'utcv':
+                item = next((i for i in _utcv_catalog_cache['items'] if i['id'] == pid or i['variant_id'] == pid or i['product_id'] == pid), None)
+            else:
+                item = next((i for i in _store_functions(provider)[4]['items'] if int(i['id']) == pid), None)
             if item:
                 limits = f' · ×{item["min_quantity"]}–{item["max_quantity"]}' if provider == 'banca' else ''
                 lines.append(f'• Закупка: {_fmt_rub(item["price"])} · Сток: {_format_stock_badge(item)}{limits}')
@@ -6571,7 +7109,7 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             try:
                 qty_for_price = _binding_qty_per_unit(binding)
                 unit_cost = (float(item.get('price_rub') or 0.0) if provider == 'r1x'
-                             else (item['price'] if provider in ('banca', 'gord', 'snow') else _calc_blum_unit_price(item, qty_for_price)))
+                             else (item['price'] if provider in ('banca', 'gord', 'snow', 'utcv') else _calc_blum_unit_price(item, qty_for_price)))
                 one_sale_cost = unit_cost * qty_for_price
                 last_ts, last_bal = _provider_balance_cache(provider)
                 if one_sale_cost > 0 and last_bal is not None and last_ts > 0 and time.time() - last_ts <= 90:
@@ -6601,7 +7139,7 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             cd_mode = 'статичное значение' if binding.get('static_customer_data') else 'автозапрос у покупателя в чате'
             lines.append(f'• Данные (<code>customer_data</code>): <b>{cd_mode}</b>')
     else:
-        lines.append('⚠️ <b>Лот ещё не привязан.</b>\nВыберите поставщика (BLUM Store, R1X3ZYY, BancaStore, Gord Store, Snow Shop) или локальную базу, чтобы включить автовыдачу.')
+        lines.append('⚠️ <b>Лот ещё не привязан.</b>\nВыберите поставщика (BLUM Store, R1X3ZYY, BancaStore, Gord Store, Snow Shop, utcv shop) или локальную базу, чтобы включить автовыдачу.')
 
     state_label = '🟢 Включён' if lot_active else '🔴 Выключен'
     rows = []
@@ -6611,8 +7149,8 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
             rows.append([('🗃 Сменить базу', f'bs_lot_db:{lot_id}'), ('🚚 Режим: База', f'bs_lot_mode:{lot_id}')])
         elif provider == 'banca':
             rows.append([('🏦 Сменить товар Banca', f'bs_banca_pick:{lot_id}:0'), ('🚚 Режим: Banca', f'bs_lot_mode:{lot_id}')])
-        elif provider in ('gord', 'snow'):
-            icon = '🛒' if provider == 'gord' else '❄️'
+        elif provider in ('gord', 'snow', 'utcv'):
+            icon = {'gord': '🛒', 'snow': '❄️', 'utcv': '💠'}[provider]
             rows.append([(f'{icon} Сменить товар {_provider_label(provider)}', f'bs_{provider}_pick:{lot_id}:0'), (f'🚚 Режим: {_provider_label(provider)}', f'bs_lot_mode:{lot_id}')])
         elif provider == 'r1x':
             rows.append([('⚡ Сменить товар R1X', f'bs_lot_r1xp:{lot_id}:0'), ('🚚 Режим: R1X', f'bs_lot_mode:{lot_id}')])
@@ -6629,7 +7167,7 @@ def _menu_lot_detail(chat_id, message_id, lot_id: str) -> None:
     else:
         rows.append([(state_label, f'bs_lot_toggle:{lot_id}')])
         rows.append([('🌐 Товар BLUM API', f'bs_lot_apicat:{lot_id}'), ('⚡ Товар R1X3ZYY', f'bs_lot_r1xp:{lot_id}:0')])
-        rows.append([('🏦 Товар BancaStore', f'bs_banca_pick:{lot_id}:0')])
+        rows.append([('🏦 Товар BancaStore', f'bs_banca_pick:{lot_id}:0'), ('💠 Товар utcv shop', f'bs_utcv_pick:{lot_id}:0')])
         rows.append([('🛒 Товар Gord Store', f'bs_gord_pick:{lot_id}:0'), ('❄️ Товар Snow Shop', f'bs_snow_pick:{lot_id}:0')])
         rows.append([('🗃 Привязать локальную базу', f'bs_lot_db:{lot_id}')])
     rows.append([('🗑 Удалить лот', f'bs_lot_del_menu:{lot_id}'), ('🔙 К лотам', 'bs_lot_set')])
@@ -6686,18 +7224,26 @@ def _run_lot_readiness_check(chat_id, message_id, lot_id: str) -> None:
             lines.append(f"{'✅' if st >= qty else '❌'} База «{_esc(db['name'])}»: доступно {st} шт. (нужно {qty} шт.)")
             if st < qty:
                 ok_all = False
-    elif provider in ('banca', 'gord', 'snow'):
+    elif provider in ('banca', 'gord', 'snow', 'utcv'):
         try:
             get_client, lookup, stock_info, refresh, _ = _store_functions(provider)
             client = get_client()
             if not client:
                 raise ValueError('API-ключ не задан')
-            pid = int(b['product_id'])
+            pid = str(b.get('product_id') or '').strip() if provider == 'utcv' else int(b['product_id'])
             item = lookup(pid, 0)
             ok, stock = stock_info(item, qty)
             if not ok or (stock is not None and stock < qty):
                 raise ValueError('Товар недоступен или недопустимое количество')
-            total = float(client.quote(pid, qty)) if provider == 'banca' else float(item['price']) * qty
+            if provider == 'banca':
+                total = float(client.quote(pid, qty))
+            elif provider == 'utcv':
+                q = client.get(f"/products/{item['product_id']}/availability", params={'variant_id': item['variant_id'], 'quantity': qty})
+                if not isinstance(q, dict) or not q.get('available'):
+                    raise ValueError('Товар недоступен в utcv shop')
+                total = round(float(q['amount']) / 100.0, 2) if q.get('amount') is not None else float(item['price']) * qty
+            else:
+                total = float(item['price']) * qty
             bal = refresh()
             if bal is None or total <= 0:
                 raise ValueError('Не удалось проверить баланс или цену')
@@ -6820,6 +7366,7 @@ def _menu_lot_mode_pick(chat_id, message_id, lot_id: str) -> None:
         [(('✅ ' if current == 'api' and cur_prov == 'banca' else '') + '🏦 Покупать через BancaStore API', f'bs_banca_pick:{lot_id}:0')],
         [(('✅ ' if current == 'api' and cur_prov == 'gord' else '') + '🛒 Покупать через Gord Store API', f'bs_gord_pick:{lot_id}:0')],
         [(('✅ ' if current == 'api' and cur_prov == 'snow' else '') + '❄️ Покупать через Snow Shop API', f'bs_snow_pick:{lot_id}:0')],
+        [(('✅ ' if current == 'api' and cur_prov == 'utcv' else '') + '💠 Покупать через utcv shop API', f'bs_utcv_pick:{lot_id}:0')],
         [(('✅ ' if current == 'database' else '') + '🗃 Выдавать из локальной базы', f'bs_lot_db:{lot_id}')],
         [('🔙 Назад', f'bs_lot_pick:{lot_id}')],
     ]
@@ -7167,6 +7714,8 @@ def _show_target(chat_id, message_id, target: str) -> None:
         _menu_gord_account(chat_id, message_id)
     elif target == 'bs_prov:snow':
         _menu_snow_account(chat_id, message_id)
+    elif target == 'bs_prov:utcv':
+        _menu_utcv_account(chat_id, message_id)
     elif target == 'bs_lot_general':
         _menu_lot_general(chat_id, message_id)
     elif target == 'bs_prov:r1x':
@@ -7337,23 +7886,39 @@ def _cb_router(call) -> None:
         _delete_plugin_from_disk(chat_id, message_id)
         return
     if data == 'bs_main':
-        _menu_main(chat_id, message_id, live_balance=True)
+        _menu_main(chat_id, message_id, live_balance=False)
         return
 
     if data == 'bs_account':
         _menu_account(chat_id, message_id, refresh=False)
         return
     if data == 'bs_account_refresh':
-        _menu_account(chat_id, message_id, refresh=True)
+        _tg_edit(chat_id, message_id, '🔄 Обновляю балансы API-магазинов…', _make_kb([[('🔙 Назад', 'bs_account')]]))
+        def _bg_acc_ref():
+            for p in ('blum', 'r1x', 'banca', 'gord', 'snow', 'utcv'):
+                _provider_clear_cooldown(p)
+            _menu_account(chat_id, message_id, refresh=True)
+        threading.Thread(target=_bg_acc_ref, daemon=True).start()
         return
     if data == 'bs_prov:blum':
         _menu_blum_account(chat_id, message_id, refresh=False)
         return
     if data == 'bs_blum_refresh':
-        _menu_blum_account(chat_id, message_id, refresh=True)
+        _tg_edit(chat_id, message_id, '🩺 Проверяю BLUM Store API…', _make_kb([[('🔙 Назад', 'bs_prov:blum')]]))
+        def _bg_blum_ref():
+            _provider_clear_cooldown('blum')
+            _menu_blum_account(chat_id, message_id, refresh=True)
+        threading.Thread(target=_bg_blum_ref, daemon=True).start()
         return
-    if data in ('bs_prov:banca', 'bs_banca_refresh'):
-        _menu_banca_account(chat_id, message_id, refresh=data.endswith('refresh'))
+    if data == 'bs_prov:banca':
+        _menu_banca_account(chat_id, message_id, refresh=False)
+        return
+    if data == 'bs_banca_refresh':
+        _tg_edit(chat_id, message_id, '🩺 Проверяю BancaStore API…', _make_kb([[('🔙 Назад', 'bs_prov:banca')]]))
+        def _bg_banca_ref():
+            _provider_clear_cooldown('banca')
+            _menu_banca_account(chat_id, message_id, refresh=True)
+        threading.Thread(target=_bg_banca_ref, daemon=True).start()
         return
     if data == 'bs_banca_key':
         _set_wait(chat_id, message_id, 'set_banca_key', 'bs_prov:banca', '🔑 Пришлите API-ключ BancaStore из профиля бота. Только сам ключ.')
@@ -7385,8 +7950,15 @@ def _cb_router(call) -> None:
             _tg_send(chat_id, '❌ ' + _esc(str(e)[:220]))
         _menu_lot_detail(chat_id, message_id, lot_id)
         return
-    if data in ('bs_prov:gord', 'bs_gord_refresh'):
-        _menu_gord_account(chat_id, message_id, refresh=data.endswith('refresh'))
+    if data == 'bs_prov:gord':
+        _menu_gord_account(chat_id, message_id, refresh=False)
+        return
+    if data == 'bs_gord_refresh':
+        _tg_edit(chat_id, message_id, '🩺 Проверяю Gord Store API…', _make_kb([[('🔙 Назад', 'bs_prov:gord')]]))
+        def _bg_gord_ref():
+            _provider_clear_cooldown('gord')
+            _menu_gord_account(chat_id, message_id, refresh=True)
+        threading.Thread(target=_bg_gord_ref, daemon=True).start()
         return
     if data == 'bs_gord_key':
         _set_wait(chat_id, message_id, 'set_gord_key', 'bs_prov:gord', '🔑 Пришлите API-ключ <b>Gord Store</b> (из профиля бота):')
@@ -7415,8 +7987,15 @@ def _cb_router(call) -> None:
             _tg_send(chat_id, '❌ ' + _esc(str(e)[:220]))
         _menu_lot_detail(chat_id, message_id, lot_id)
         return
-    if data in ('bs_prov:snow', 'bs_snow_refresh'):
-        _menu_snow_account(chat_id, message_id, refresh=data.endswith('refresh'))
+    if data == 'bs_prov:snow':
+        _menu_snow_account(chat_id, message_id, refresh=False)
+        return
+    if data == 'bs_snow_refresh':
+        _tg_edit(chat_id, message_id, '🩺 Проверяю Snow Shop API…', _make_kb([[('🔙 Назад', 'bs_prov:snow')]]))
+        def _bg_snow_ref():
+            _provider_clear_cooldown('snow')
+            _menu_snow_account(chat_id, message_id, refresh=True)
+        threading.Thread(target=_bg_snow_ref, daemon=True).start()
         return
     if data == 'bs_snow_key':
         _set_wait(chat_id, message_id, 'set_snow_key', 'bs_prov:snow', '🔑 Пришлите API-ключ <b>Snow Shop</b>:')
@@ -7445,6 +8024,43 @@ def _cb_router(call) -> None:
             _tg_send(chat_id, '❌ ' + _esc(str(e)[:220]))
         _menu_lot_detail(chat_id, message_id, lot_id)
         return
+    if data == 'bs_prov:utcv':
+        _menu_utcv_account(chat_id, message_id, refresh=False)
+        return
+    if data == 'bs_utcv_refresh':
+        _tg_edit(chat_id, message_id, '🩺 Проверяю utcv shop API…', _make_kb([[('🔙 Назад', 'bs_prov:utcv')]]))
+        def _bg_utcv_ref():
+            _provider_clear_cooldown('utcv')
+            _menu_utcv_account(chat_id, message_id, refresh=True)
+        threading.Thread(target=_bg_utcv_ref, daemon=True).start()
+        return
+    if data == 'bs_utcv_key':
+        _set_wait(chat_id, message_id, 'set_utcv_key', 'bs_prov:utcv', '🔑 Пришлите API-ключ <b>utcv shop</b> (из профиля в разделе API):')
+        return
+    if data == 'bs_utcv_del_ask':
+        _tg_edit(chat_id, message_id, 'Удалить API-ключ utcv shop из плагина?', _make_kb([[('✅ Удалить', 'bs_utcv_del_yes'), ('❌ Отмена', 'bs_prov:utcv')]]))
+        return
+    if data == 'bs_utcv_del_yes':
+        cfg_set('utcv_api_key', '')
+        _reset_utcv_runtime()
+        _menu_utcv_account(chat_id, message_id)
+        return
+    if data.startswith('bs_utcv_cat:') or data == 'bs_utcv_cat_ref':
+        _menu_utcv_catalog(chat_id, message_id, int(data.split(':')[1]) if ':' in data else 0, refresh=data.endswith('_ref'))
+        return
+    if data.startswith('bs_utcv_pick:') or data.startswith('bs_utcv_pick_ref:'):
+        parts = data.split(':')
+        _menu_utcv_catalog(chat_id, message_id, int(parts[2]) if len(parts) > 2 else 0, lot_id=parts[1], refresh=parts[0].endswith('_ref'))
+        return
+    if data.startswith('bs_utcv_bind:'):
+        _, lot_id, vid = data.split(':', 2)
+        try:
+            _configure_lot_utcv(lot_id, vid)
+            _tg_send(chat_id, '✅ Товар utcv shop привязан к лоту.')
+        except Exception as e:
+            _tg_send(chat_id, '❌ ' + _esc(str(e)[:220]))
+        _menu_lot_detail(chat_id, message_id, lot_id)
+        return
     if data.startswith('bs_proxy:'):
         prov = _provider_code(data.split(':', 1)[1])
         cur = str(cfg_get(f'{prov}_proxy') or '').strip()
@@ -7464,7 +8080,11 @@ def _cb_router(call) -> None:
         _menu_r1x_account(chat_id, message_id, refresh=False)
         return
     if data == 'bs_r1x_refresh':
-        _menu_r1x_account(chat_id, message_id, refresh=True)
+        _tg_edit(chat_id, message_id, '🩺 Проверяю R1X3ZYY API…', _make_kb([[('🔙 Назад', 'bs_prov:r1x')]]))
+        def _bg_r1x_ref():
+            _provider_clear_cooldown('r1x')
+            _menu_r1x_account(chat_id, message_id, refresh=True)
+        threading.Thread(target=_bg_r1x_ref, daemon=True).start()
         return
     if data == 'bs_r1x_set_keys':
         _set_wait(
@@ -8291,6 +8911,24 @@ def _text_handler(message) -> None:
         _tg_send(chat_id, f'✅ Ключ Snow Shop сохранён!\n💰 Баланс: <b>{_fmt_rub(bal)}</b>')
         _menu_snow_account(chat_id, None, refresh=True)
         return
+    if action == 'set_utcv_key':
+        _delete_user_message(message)
+        key = text.strip()
+        if len(key) < 8 or any(c.isspace() for c in key):
+            _tg_send(chat_id, '❌ Некорректный формат ключа utcv shop.')
+            return
+        try:
+            bal = _parse_utcv_balance_rub(UtcvClient(key, str(cfg_get('utcv_base_url') or UTCV_BASE_URL), str(cfg_get('utcv_proxy') or '')).get('/balance'))
+        except Exception as e:
+            _tg_send(chat_id, '❌ Ключ utcv shop не сохранён: ' + _esc(str(e)[:220]))
+            return
+        _waiting.pop(chat_id, None)
+        cfg_set('utcv_api_key', key)
+        _reset_utcv_runtime()
+        _request_stock_check()
+        _tg_send(chat_id, f'✅ Ключ utcv shop сохранён!\n💰 Баланс: <b>{_fmt_rub(bal)}</b>')
+        _menu_utcv_account(chat_id, None, refresh=True)
+        return
     if action == 'set_proxy':
         _delete_user_message(message)
         prov = _provider_code(st.get('provider'))
@@ -8315,6 +8953,8 @@ def _text_handler(message) -> None:
             _reset_gord_runtime()
         elif prov == 'snow':
             _reset_snow_runtime()
+        elif prov == 'utcv':
+            _reset_utcv_runtime()
         _tg_send(chat_id, f'✅ Прокси для {_esc(_provider_label(prov))}: <code>{_esc(_mask_proxy_url(proxy_val))}</code>')
         _show_target(chat_id, None, f'bs_prov:{prov}')
         return
